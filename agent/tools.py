@@ -481,7 +481,10 @@ def function_ranges(path, name):
     defs = [n for n in tree.body
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name]
     if not defs:
-        return f"no module-level definition of '{name}' found in {q}"
+        existing = [n.name for n in tree.body
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        listing = ", ".join(existing) if existing else "none"
+        return f"no module-level definition of '{name}' found in {q}; module-level defs: {listing}"
 
     aliases = _module_level_aliases(tree)
 
