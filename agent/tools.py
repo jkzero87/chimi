@@ -284,14 +284,107 @@ def _backup(q):
     shutil.copy2(q, backup)
     return backup
 
-def _diff_result(diff_text, backup=None):
+def _diff_result(diff_text, backup=None, note=None):
     if backup is not None:
         diff_text += f"\n[backup: {backup}]"
+    if note is not None:
+        diff_text += f"\n{note}"
     truncated = len(diff_text) > MAX_CHARS
     diff_text = diff_text[:MAX_CHARS]
     if truncated:
         diff_text += TRUNCATION_NOTE
     return diff_text or "(sin cambios)"
+
+_MIN_BLANK_RUN = 3
+
+def _blank_run_note(new_content, touched_start, touched_len):
+    """Short note ("note: N consecutive blank lines at A-B") if the edit
+    produced a run of >=3 consecutive blank lines touching or immediately
+    bordering the lines the edit wrote. touched_start/touched_len are
+    1-indexed, in the same line numbering the edit itself used (everything
+    before the edit is unchanged, so that numbering is valid in the result
+    too); touched_len may be 0 for a pure deletion (replace_lines with
+    empty text). A 1-line halo on each side of the touched span catches a
+    run made entirely of pre-existing lines the edit merely joined -- e.g.
+    deleting a def that sat between two 2-blank-line blocks, leaving 4
+    blanks with none of them being new content.
+
+    Uses splitlines(), not split("\\n"): a real trailing newline must not
+    register as an extra phantom blank line, which would false-positive on
+    every well-formatted file that simply ends in "\\n".
+
+    Returns None if no such run exists.
+    """
+    lines = new_content.splitlines()
+    n = len(lines)
+    if n == 0:
+        return None
+    window_start = max(1, touched_start - 1)
+    window_end = min(n, touched_start + max(touched_len, 1))
+
+    i = 0
+    while i < n:
+        if lines[i].strip() != "":
+            i += 1
+            continue
+        j = i
+        while j < n and lines[j].strip() == "":
+            j += 1
+        run_start, run_end = i + 1, j  # 1-indexed inclusive
+        run_len = run_end - run_start + 1
+        if run_len >= _MIN_BLANK_RUN and run_start <= window_end and run_end >= window_start:
+            return f"note: {run_len} consecutive blank lines at {run_start}-{run_end}"
+        i = j
+    return None
+
+def _zero_gap_note(new_content, touched_start, touched_len):
+    """Short note if the edit left two MODULE-LEVEL def/async def/class
+    boundaries with zero blank lines between them, touching or bordering
+    the edited region -- the mirror image of _blank_run_note. This is the
+    other half of the bug class that motivated insert_lines: before it
+    existed, a replace_lines edit twice consumed the blank lines bordering
+    an insertion point, once leaving zero on one side.
+
+    Deliberately narrow to avoid false-positiving on legitimate style:
+    - Only module-level boundaries (tree.body), not nested defs -- methods
+      inside a class routinely sit one blank line apart, which is not a bug.
+    - Only exactly zero blank lines, not "fewer than two" -- zero separation
+      between top-level statements is a mistake under essentially every
+      real style, while one blank line is a convention this tool has no
+      business second-guessing.
+    - Windowed to the edited region, like _blank_run_note, so a pre-existing
+      zero-gap elsewhere in the file is never attributed to this edit.
+
+    Returns None if new_content isn't valid Python or no such adjacency
+    exists near the edit.
+    """
+    try:
+        tree = ast.parse(new_content)
+    except SyntaxError:
+        return None
+    lines = new_content.splitlines()
+    n = len(lines)
+    window_start = max(1, touched_start - 1)
+    window_end = min(n, touched_start + max(touched_len, 1))
+
+    top_level = sorted(
+        (node for node in tree.body
+         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))),
+        key=lambda node: node.lineno,
+    )
+    for prev, nxt in zip(top_level, top_level[1:]):
+        prev_end = prev.end_lineno
+        next_start = nxt.decorator_list[0].lineno if nxt.decorator_list else nxt.lineno
+        if next_start - prev_end == 1 and prev_end <= window_end and next_start >= window_start:
+            return f"note: no blank line between defs at {prev_end} and {next_start}"
+    return None
+
+def _edit_notes(new_content, suffix, touched_start, touched_len):
+    notes = [_blank_run_note(new_content, touched_start, touched_len)]
+    if suffix == ".py":
+        notes.append(_zero_gap_note(new_content, touched_start, touched_len))
+    notes = [n for n in notes if n]
+    return "\n".join(notes) if notes else None
 
 def write_file(path, content, dry_run=True):
     q = _safe_new(path)
@@ -424,9 +517,10 @@ def replace_lines(path, start_line, end_line, text, dry_run=True):
         txt.splitlines(keepends=True), new_content.splitlines(keepends=True),
         fromfile=str(q), tofile=str(q),
     ))
+    note = _edit_notes(new_content, q.suffix, start_line, len(replacement))
 
     if dry_run:
-        return _diff_result(diff)
+        return _diff_result(diff, note=note)
 
     size = end_line - start_line + 1
     if size > DELETE_REVIEW_MAX_LINES:
@@ -434,12 +528,12 @@ def replace_lines(path, start_line, end_line, text, dry_run=True):
             "RECHAZADO: requiere revisión humana antes de aplicarse "
             f"(el rango tiene {size} líneas, más del límite de revisión "
             f"({DELETE_REVIEW_MAX_LINES})). Diff que se habría aplicado:\n"
-            + _diff_result(diff)
+            + _diff_result(diff, note=note)
         )
 
     backup = _backup(q)
     q.write_text(new_content)
-    return _diff_result(diff, backup)
+    return _diff_result(diff, backup, note)
 
 def insert_lines(path, after_line, text, dry_run=True):
     """Insert `text` as new lines immediately after line after_line (1-indexed),
@@ -469,9 +563,10 @@ def insert_lines(path, after_line, text, dry_run=True):
         txt.splitlines(keepends=True), new_content.splitlines(keepends=True),
         fromfile=str(q), tofile=str(q),
     ))
+    note = _edit_notes(new_content, q.suffix, after_line + 1, len(replacement))
 
     if dry_run:
-        return _diff_result(diff)
+        return _diff_result(diff, note=note)
 
     size = len(replacement)
     if size > DELETE_REVIEW_MAX_LINES:
@@ -479,12 +574,12 @@ def insert_lines(path, after_line, text, dry_run=True):
             "RECHAZADO: requiere revisión humana antes de aplicarse "
             f"(el texto a insertar tiene {size} líneas, más del límite de revisión "
             f"({DELETE_REVIEW_MAX_LINES})). Diff que se habría aplicado:\n"
-            + _diff_result(diff)
+            + _diff_result(diff, note=note)
         )
 
     backup = _backup(q)
     q.write_text(new_content)
-    return _diff_result(diff, backup)
+    return _diff_result(diff, backup, note)
 
 def check_syntax(path):
     q = _safe(path)

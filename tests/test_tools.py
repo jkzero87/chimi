@@ -588,6 +588,105 @@ def test_insert_lines_registered_in_system_prompt():
     assert "insert_lines(path, after_line, text, dry_run)" in t.SYSTEM
 
 
+# --- edit-region notes: blank-run / zero-gap (shared by insert_lines and
+# replace_lines via _diff_result/_edit_notes) ---
+
+def test_insert_lines_note_on_blank_run_dry_run(tmp_path):
+    f = tmp_path / "sample.py"
+    f.write_text("def foo():\n    return 1\n\n\ndef bar():\n    return 2\n")
+    result = t.insert_lines("sample.py", 4, "\n\ndef baz():\n    return 3\n\n\n", dry_run=True)
+    assert "note: 4 consecutive blank lines at 3-6" in result
+    assert f.read_text() == "def foo():\n    return 1\n\n\ndef bar():\n    return 2\n"
+
+
+def test_insert_lines_note_on_blank_run_applied(tmp_path):
+    f = tmp_path / "sample.py"
+    f.write_text("def foo():\n    return 1\n\n\ndef bar():\n    return 2\n")
+    result = t.insert_lines("sample.py", 4, "\n\ndef baz():\n    return 3\n\n\n", dry_run=False)
+    assert "note: 4 consecutive blank lines at 3-6" in result
+    assert f.read_text() == (
+        "def foo():\n    return 1\n\n\n\n\ndef baz():\n    return 3\n\n\ndef bar():\n    return 2\n"
+    )
+
+
+def test_replace_lines_note_on_blank_run_dry_run(tmp_path):
+    f = tmp_path / "sample.py"
+    f.write_text("def foo():\n    pass\n\ndef bar():\n    pass\n")
+    result = t.replace_lines("sample.py", 2, 2, "    pass\n\n\n", dry_run=True)
+    assert "note: 3 consecutive blank lines at 3-5" in result
+    assert f.read_text() == "def foo():\n    pass\n\ndef bar():\n    pass\n"
+
+
+def test_replace_lines_note_on_blank_run_applied(tmp_path):
+    f = tmp_path / "sample.py"
+    f.write_text("def foo():\n    pass\n\ndef bar():\n    pass\n")
+    result = t.replace_lines("sample.py", 2, 2, "    pass\n\n\n", dry_run=False)
+    assert "note: 3 consecutive blank lines at 3-5" in result
+    assert f.read_text() == "def foo():\n    pass\n\n\n\ndef bar():\n    pass\n"
+
+
+def test_insert_lines_boundary_exactly_two_blanks_no_note(tmp_path):
+    f = tmp_path / "sample.py"
+    f.write_text("def foo():\n    return 1\n\n\ndef bar():\n    return 2\n")
+    result = t.insert_lines("sample.py", 2, "\n\ndef baz():\n    return 3", dry_run=True)
+    assert "note:" not in result
+    assert f.read_text() == "def foo():\n    return 1\n\n\ndef bar():\n    return 2\n"
+
+
+def test_replace_lines_boundary_exactly_two_blanks_no_note(tmp_path):
+    f = tmp_path / "sample.py"
+    f.write_text("def foo():\n    return 1\n\n\ndef bar():\n    return 2\n")
+    result = t.replace_lines("sample.py", 1, 2, "def foo():\n    return 100", dry_run=True)
+    assert "note:" not in result
+    assert f.read_text() == "def foo():\n    return 1\n\n\ndef bar():\n    return 2\n"
+
+
+def test_insert_lines_note_on_zero_gap(tmp_path):
+    f = tmp_path / "sample.py"
+    f.write_text("def foo():\n    return 1\n\n\ndef bar():\n    return 2\n")
+    result = t.insert_lines("sample.py", 4, "def baz():\n    return 3", dry_run=True)
+    assert "note: no blank line between defs at 6 and 7" in result
+
+
+def test_replace_lines_note_on_zero_gap(tmp_path):
+    f = tmp_path / "sample.py"
+    f.write_text("def foo():\n    return 1\n\ndef bar():\n    return 2\n")
+    result = t.replace_lines("sample.py", 3, 3, "", dry_run=True)
+    assert "note: no blank line between defs at 2 and 3" in result
+
+
+def test_zero_gap_note_not_triggered_for_nested_defs(tmp_path):
+    """Methods inside a class are not module-level; sitting zero blank lines
+    apart is not the bug this note targets, so it must stay silent even when
+    the edit directly borders that (nested) boundary.
+    """
+    f = tmp_path / "nested.py"
+    f.write_text("class C:\n    def a(self):\n        return 1\n    def b(self):\n        return 2\n")
+    result = t.replace_lines("nested.py", 3, 3, "        return 100", dry_run=True)
+    assert "note:" not in result
+
+
+def test_zero_gap_note_windowed_to_edit(tmp_path):
+    """A pre-existing zero-gap elsewhere in the file must not be attributed
+    to an unrelated edit far away from it.
+    """
+    f = tmp_path / "far.py"
+    f.write_text(
+        "def a():\n    return 1\ndef b():\n    return 2\n\n\n"
+        "def c():\n    return 3\n\n\ndef d():\n    return 4\n"
+    )
+    result = t.replace_lines("far.py", 12, 12, "    return 400", dry_run=True)
+    assert "note:" not in result
+
+
+def test_blank_run_note_applies_to_non_python_files_zero_gap_does_not(tmp_path):
+    f = tmp_path / "notes.txt"
+    f.write_text("alpha\nbeta\n\n\ndef looks_like_code():\n    pass\n")
+    result = t.insert_lines("notes.txt", 2, "\n\n", dry_run=True)
+    assert "note: 4 consecutive blank lines at 3-6" in result
+    assert "blank line between defs" not in result
+
+
 # --- check_syntax ---
 
 def test_check_syntax_valid(tmp_path):
