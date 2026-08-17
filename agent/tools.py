@@ -3,7 +3,7 @@ which modify the filesystem under ROOT (dry_run defaults to true on both).
 Copied from llm/harness/tools.py 2026-08-15, adapted to import ROOT,
 MAX_CHARS and GREP_MAX_MATCHES from config.py instead of hardcoding them.
 """
-import ast, difflib, ipaddress, os, re, shutil, socket, subprocess
+import ast, difflib, hashlib, ipaddress, os, re, shutil, socket, subprocess
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
@@ -107,6 +107,19 @@ def _safe_new(p):
     if not q.parent.exists():
         raise ValueError(f"el directorio padre no existe: {q.parent} (las rutas relativas se resuelven desde {ROOT})")
     return q
+
+def _fingerprint(path):
+    """Hash of the current bytes at `path`, resolved the same way all three
+    write tools resolve it (_safe_new: within ROOT, parent must exist, the
+    file itself need not). None means the file doesn't exist yet -- the
+    write_file-creates-a-new-file case. Used to detect, at apply_pending
+    time, whether a file has changed since a dry-run captured a pending
+    edit against it.
+    """
+    q = _safe_new(path)
+    if not q.exists():
+        return None
+    return hashlib.sha256(q.read_bytes()).hexdigest()
 
 def list_dir(path="."):
     d = _safe(path)

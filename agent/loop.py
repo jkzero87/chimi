@@ -8,9 +8,10 @@ from config import PORT
 from agent.llm import llm_json
 from agent.profiles import MAX_HISTORY_CHARS as PROFILE_MAX_HISTORY_CHARS
 from agent.server import ensure
-from agent.tools import TOOLS, SYSTEM
+from agent.tools import TOOLS, SYSTEM, _fingerprint
 
 _CONTEXT_ERROR_MARKERS = ("context", "n_ctx", "too long", "exceed")
+_WRITE_TOOLS = {"write_file", "delete_lines", "replace_lines"}
 
 def _capped_history(entries, max_history_chars):
     full = "".join(entries)
@@ -52,6 +53,7 @@ def local_task(task, max_steps=5, verbose=True, max_history_chars=None, max_toke
         max_tokens = config.PLANNER_MAX_TOKENS
     history_entries = []
     tool_calls = []
+    pending = []
     history_capped = False
     for step in range(1, max_steps + 1):
         remaining = max_steps - step + 1
@@ -68,10 +70,11 @@ def local_task(task, max_steps=5, verbose=True, max_history_chars=None, max_toke
                     "answer": f"servidor reportó error de contexto: {e}",
                     "history_capped": history_capped,
                     "tool_calls": tool_calls,
+                    "pending": pending,
                 }
             raise
         if not isinstance(plan, dict):
-            return {"status": "ERROR", "answer": f"plan inválido: {plan}", "history_capped": history_capped, "tool_calls": tool_calls}
+            return {"status": "ERROR", "answer": f"plan inválido: {plan}", "history_capped": history_capped, "tool_calls": tool_calls, "pending": pending}
         if plan.get("raw_text") or plan.get("call_failed"):
             flag = "raw_text" if plan.get("raw_text") else "call_failed"
             offending = str(plan.get("answer", ""))[:500]
@@ -81,6 +84,7 @@ def local_task(task, max_steps=5, verbose=True, max_history_chars=None, max_toke
                 "steps": step,
                 "history_capped": history_capped,
                 "tool_calls": tool_calls,
+                "pending": pending,
             }
         if plan.get("done") or not plan.get("tool"):
             return {
@@ -89,6 +93,7 @@ def local_task(task, max_steps=5, verbose=True, max_history_chars=None, max_toke
                 "steps": step,
                 "history_capped": history_capped,
                 "tool_calls": tool_calls,
+                "pending": pending,
             }
         name, args = plan.get("tool"), plan.get("args") or {}
         tool_calls.append({"step": step, "tool": name, "args": args})
@@ -99,12 +104,15 @@ def local_task(task, max_steps=5, verbose=True, max_history_chars=None, max_toke
         except Exception as e:
             obs = f"ERROR: {e}"
         history_entries.append(f"\n--- {name}({args}) ---\n{obs}\n")
+        if name in _WRITE_TOOLS and args.get("dry_run", True) and not obs.startswith("RECHAZADO") and not obs.startswith("ERROR:"):
+            pending.append({"tool": name, "args": dict(args), "fingerprint": _fingerprint(args["path"])})
     return {
         "status": "MAX_STEPS",
         "answer": "no terminé en los pasos permitidos",
         "history": "".join(history_entries)[-1500:],
         "history_capped": history_capped,
         "tool_calls": tool_calls,
+        "pending": pending,
     }
 
 def run_task(task, max_steps=14):
@@ -129,3 +137,66 @@ def run_task(task, max_steps=14):
     result["profile"] = "deep"
     result["escalation_reason"] = reason
     return result
+
+def apply_pending(pending):
+    """Replay captured dry-run writes with dry_run=False, using the args
+    captured verbatim at dry-run time -- the planner is not consulted again,
+    closing the gap where an "approval" run silently regenerates the edit
+    from scratch instead of replaying what was actually shown to the user.
+
+    Applied bottom-up: within each file, sorted by start_line descending,
+    since an earlier edit shifts the line numbers of everything below it.
+    write_file has no start_line (it replaces the whole file rather than a
+    range), so it sorts first (treated as start_line=+inf).
+
+    Staleness is checked ONCE per file, against the state before any of
+    *this batch's* own edits touch it -- not before every individual edit.
+    A per-edit check would misfire on a legitimate multi-edit-same-file
+    batch: applying the bottom-most edit changes the file's hash, so the
+    next pending item (captured against the original, pristine file) would
+    look "stale" even though nothing external touched it. If the file
+    doesn't match what its first-processed edit saw at dry-run time, every
+    pending edit for that file is refused, since none of their line ranges
+    can be trusted against unknown, live content.
+    A write_file queued alongside another edit for the same file (rather
+    than alone) is its own conflict: write_file replaces the whole file, so
+    it can't be reconciled with an edit that assumes preserved line
+    numbers -- both are refused with a clear reason instead of one silently
+    clobbering the other.
+
+    Not registered in TOOLS and never mentioned in SYSTEM: the planner must
+    not be able to call this itself.
+
+    Consumes `pending` (clears it in place) so nothing in it can be applied
+    twice.
+    """
+    ordered = sorted(pending, key=lambda item: item["args"].get("start_line", float("inf")), reverse=True)
+    by_path = {}
+    for item in ordered:
+        by_path.setdefault(item["args"]["path"], []).append(item)
+
+    results = []
+    for path, items in by_path.items():
+        if len(items) > 1 and any(it["tool"] == "write_file" for it in items):
+            for item in items:
+                results.append({
+                    "tool": item["tool"], "path": path, "applied": False,
+                    "result": f"REFUSED: {path} has a write_file pending alongside another edit in the same batch; a full-file rewrite can't be reconciled with a range edit on the same file.",
+                })
+            continue
+
+        stale = _fingerprint(path) != items[0]["fingerprint"]
+        for item in items:
+            if stale:
+                results.append({
+                    "tool": item["tool"], "path": path, "applied": False,
+                    "result": f"REFUSED: {path} changed since the dry-run that produced this pending edit; refusing to apply against stale line numbers.",
+                })
+                continue
+            args = dict(item["args"])
+            args["dry_run"] = False
+            obs = TOOLS[item["tool"]](**args)
+            results.append({"tool": item["tool"], "path": path, "applied": True, "result": obs})
+
+    pending.clear()
+    return results
