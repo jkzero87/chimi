@@ -11,7 +11,7 @@ from agent.server import ensure
 from agent.tools import TOOLS, SYSTEM, _fingerprint
 
 _CONTEXT_ERROR_MARKERS = ("context", "n_ctx", "too long", "exceed")
-_WRITE_TOOLS = {"write_file", "delete_lines", "replace_lines"}
+_WRITE_TOOLS = {"write_file", "delete_lines", "replace_lines", "insert_lines"}
 
 def _capped_history(entries, max_history_chars):
     full = "".join(entries)
@@ -146,8 +146,14 @@ def apply_pending(pending):
 
     Applied bottom-up: within each file, sorted by start_line descending,
     since an earlier edit shifts the line numbers of everything below it.
-    write_file has no start_line (it replaces the whole file rather than a
-    range), so it sorts first (treated as start_line=+inf).
+    insert_lines has no start_line -- it has after_line instead -- but the
+    same reasoning applies: inserting after a line shifts everything below
+    it exactly like a range edit's start_line does, so after_line is used
+    as its sort key in the same descending scheme (0 sorts last, i.e. an
+    insert at the top of the file is applied last, correctly leaving lines
+    below it alone until then). write_file has neither key (it replaces the
+    whole file rather than a range or a point), so it sorts first (treated
+    as +inf).
 
     Staleness is checked ONCE per file, against the state before any of
     *this batch's* own edits touch it -- not before every individual edit.
@@ -170,7 +176,11 @@ def apply_pending(pending):
     Consumes `pending` (clears it in place) so nothing in it can be applied
     twice.
     """
-    ordered = sorted(pending, key=lambda item: item["args"].get("start_line", float("inf")), reverse=True)
+    ordered = sorted(
+        pending,
+        key=lambda item: item["args"].get("start_line") or item["args"].get("after_line", float("inf")),
+        reverse=True,
+    )
     by_path = {}
     for item in ordered:
         by_path.setdefault(item["args"]["path"], []).append(item)

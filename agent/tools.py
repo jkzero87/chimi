@@ -441,6 +441,51 @@ def replace_lines(path, start_line, end_line, text, dry_run=True):
     q.write_text(new_content)
     return _diff_result(diff, backup)
 
+def insert_lines(path, after_line, text, dry_run=True):
+    """Insert `text` as new lines immediately after line after_line (1-indexed),
+    deleting nothing. after_line=0 inserts at the top of the file. Same
+    trailing-newline handling as replace_lines (see the comment there): a
+    trailing "\\n" in text must not become a spurious blank line.
+    """
+    q = _safe(path)
+    txt = q.read_text(errors="replace")
+    lines = txt.split("\n")
+    n = len(lines)
+    if after_line < 0 or after_line > n:
+        return f"RECHAZADO: after_line {after_line} fuera de límites; el archivo tiene {n} líneas"
+
+    replacement = text.split("\n") if text else []
+    if text.endswith("\n"):
+        replacement = replacement[:-1]
+    new_content = "\n".join(lines[:after_line] + replacement + lines[after_line:])
+
+    if q.suffix == ".py":
+        try:
+            ast.parse(new_content)
+        except SyntaxError as e:
+            return f"RECHAZADO: el resultado tendría sintaxis Python inválida: {e}"
+
+    diff = "".join(difflib.unified_diff(
+        txt.splitlines(keepends=True), new_content.splitlines(keepends=True),
+        fromfile=str(q), tofile=str(q),
+    ))
+
+    if dry_run:
+        return _diff_result(diff)
+
+    size = len(replacement)
+    if size > DELETE_REVIEW_MAX_LINES:
+        return (
+            "RECHAZADO: requiere revisión humana antes de aplicarse "
+            f"(el texto a insertar tiene {size} líneas, más del límite de revisión "
+            f"({DELETE_REVIEW_MAX_LINES})). Diff que se habría aplicado:\n"
+            + _diff_result(diff)
+        )
+
+    backup = _backup(q)
+    q.write_text(new_content)
+    return _diff_result(diff, backup)
+
 def check_syntax(path):
     q = _safe(path)
     if q.suffix != ".py":
@@ -522,7 +567,7 @@ def function_ranges(path, name):
 TOOLS = {"list_dir": list_dir, "read_file": read_file,
          "grep_files": grep_files, "run_safe_bash": run_safe_bash,
          "write_file": write_file, "delete_lines": delete_lines,
-         "replace_lines": replace_lines,
+         "replace_lines": replace_lines, "insert_lines": insert_lines,
          "check_syntax": check_syntax, "function_ranges": function_ranges,
          "fetch_url": fetch_url}
 
@@ -541,6 +586,11 @@ Available tools:
                                            without writing. You MUST show the diff and get the
                                            user's approval before calling again with dry_run=false.
 - replace_lines(path, start_line, end_line, text, dry_run)  replace a 1-indexed inclusive line range with `text` (empty text deletes it); dry_run defaults to true, same approval rule as above.
+- insert_lines(path, after_line, text, dry_run)  insert `text` as new lines after line after_line
+                                           (1-indexed; 0 = top of file) WITHOUT touching or
+                                           re-emitting any existing line -- use this to add new
+                                           code, not replace_lines on surrounding blank lines.
+                                           dry_run defaults to true, same approval rule as above.
 - check_syntax(path)        parse a .py file with ast.parse; reports OK or the exact SyntaxError
                              (line and offset).
 - function_ranges(path, name)  for a .py file, list every MODULE-LEVEL def/async def named `name`

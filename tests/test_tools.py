@@ -480,6 +480,114 @@ def test_replace_lines_registered_in_system_prompt():
     assert "replace_lines(path, start_line, end_line, text, dry_run)" in t.SYSTEM
 
 
+# --- insert_lines ---
+
+def test_insert_lines_at_top(tmp_path):
+    f = tmp_path / "sample.txt"
+    f.write_text("a\nb\nc\n")
+    result = t.insert_lines("sample.txt", 0, "X\nY", dry_run=False)
+    assert not result.startswith("RECHAZADO")
+    assert f.read_text() == "X\nY\na\nb\nc\n"
+    backups = list(tmp_path.glob("sample.txt.bak_*"))
+    assert len(backups) == 1
+    assert backups[0].read_text() == "a\nb\nc\n"
+
+
+def test_insert_lines_at_end_of_file(tmp_path):
+    f = tmp_path / "sample.txt"
+    f.write_text("a\nb\nc\n")
+    result = t.insert_lines("sample.txt", 3, "X\nY", dry_run=False)
+    assert not result.startswith("RECHAZADO")
+    assert f.read_text() == "a\nb\nc\nX\nY\n"
+
+
+def test_insert_lines_mid_file(tmp_path):
+    f = tmp_path / "sample.txt"
+    f.write_text("a\nb\nc\nd\n")
+    result = t.insert_lines("sample.txt", 2, "X\nY", dry_run=False)
+    assert not result.startswith("RECHAZADO")
+    assert f.read_text() == "a\nb\nX\nY\nc\nd\n"
+
+
+def test_insert_lines_deletes_nothing(tmp_path):
+    f = tmp_path / "sample.txt"
+    original = "a\nb\nc\nd\n"
+    f.write_text(original)
+    t.insert_lines("sample.txt", 2, "X", dry_run=False)
+    result = f.read_text()
+    for line in original.split("\n"):
+        if line:
+            assert line in result
+
+
+def test_insert_lines_trailing_newline_does_not_insert_blank_line(tmp_path):
+    f = tmp_path / "ten.txt"
+    original = "".join(f"L{i}\n" for i in range(1, 6))  # L1..L5
+    f.write_text(original)
+    result = t.insert_lines("ten.txt", 2, "NUEVA A\nNUEVA B\n", dry_run=False)
+    assert not result.startswith("RECHAZADO")
+    assert f.read_text() == "L1\nL2\nNUEVA A\nNUEVA B\nL3\nL4\nL5\n"
+
+
+def test_insert_lines_no_trailing_newline_same_result_as_with_one(tmp_path):
+    f = tmp_path / "ten.txt"
+    original = "".join(f"L{i}\n" for i in range(1, 6))
+    f.write_text(original)
+    result = t.insert_lines("ten.txt", 2, "NUEVA A\nNUEVA B", dry_run=False)
+    assert not result.startswith("RECHAZADO")
+    assert f.read_text() == "L1\nL2\nNUEVA A\nNUEVA B\nL3\nL4\nL5\n"
+
+
+def test_insert_lines_empty_text_is_a_no_op_on_content(tmp_path):
+    f = tmp_path / "sample.txt"
+    original = "a\nb\nc\n"
+    f.write_text(original)
+    result = t.insert_lines("sample.txt", 1, "", dry_run=False)
+    assert not result.startswith("RECHAZADO")
+    assert f.read_text() == original
+
+
+def test_insert_lines_dry_run_does_not_write(tmp_path):
+    f = tmp_path / "sample.txt"
+    f.write_text("a\nb\nc\n")
+    result = t.insert_lines("sample.txt", 1, "X", dry_run=True)
+    assert f.read_text() == "a\nb\nc\n"
+    assert "X" in result
+    assert not list(tmp_path.glob("sample.txt.bak_*"))
+
+
+def test_insert_lines_out_of_range_names_line_count(tmp_path):
+    f = tmp_path / "sample.txt"
+    f.write_text("a\nb\nc\n")
+    n = len(f.read_text().split("\n"))
+    result = t.insert_lines("sample.txt", 99, "X", dry_run=True)
+    assert result.startswith("RECHAZADO")
+    assert str(n) in result
+
+
+def test_insert_lines_refuses_invalid_python_result(tmp_path):
+    f = tmp_path / "bad.py"
+    f.write_text("def foo():\n    return 1\n")
+    result = t.insert_lines("bad.py", 1, "    def broken(:", dry_run=False)
+    assert result.startswith("RECHAZADO")
+    assert f.read_text() == "def foo():\n    return 1\n"
+
+
+def test_insert_lines_oversized_insertion_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(t, "DELETE_REVIEW_MAX_LINES", 3)
+    f = tmp_path / "sample.txt"
+    original = "a\nb\n"
+    f.write_text(original)
+    result = t.insert_lines("sample.txt", 1, "X\nY\nZ\nW", dry_run=False)
+    assert result.startswith("RECHAZADO")
+    assert f.read_text() == original
+    assert not list(tmp_path.glob("sample.txt.bak_*"))
+
+
+def test_insert_lines_registered_in_system_prompt():
+    assert "insert_lines(path, after_line, text, dry_run)" in t.SYSTEM
+
+
 # --- check_syntax ---
 
 def test_check_syntax_valid(tmp_path):

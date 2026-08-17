@@ -304,6 +304,24 @@ def test_local_task_dry_run_replace_lines_captures_pending_with_fingerprint(tmp_
     assert f.read_text() == "a\nb\nc\n"
 
 
+def test_local_task_dry_run_insert_lines_captures_pending_with_fingerprint(tmp_path, monkeypatch):
+    monkeypatch.setattr(t, "ROOT", tmp_path)
+    f = tmp_path / "sample.txt"
+    f.write_text("a\nb\nc\n")
+    monkeypatch.setattr(l, "llm_json", _fake_llm_json_sequence(
+        {"tool": "insert_lines", "args": {"path": "sample.txt", "after_line": 1, "text": "X"}},
+    ))
+
+    result = l.local_task("task", max_steps=3)
+
+    assert result["pending"] == [{
+        "tool": "insert_lines",
+        "args": {"path": "sample.txt", "after_line": 1, "text": "X"},
+        "fingerprint": hashlib.sha256(b"a\nb\nc\n").hexdigest(),
+    }]
+    assert f.read_text() == "a\nb\nc\n"
+
+
 def test_local_task_real_write_not_added_to_pending(tmp_path, monkeypatch):
     monkeypatch.setattr(t, "ROOT", tmp_path)
     monkeypatch.setattr(l, "llm_json", _fake_llm_json_sequence(
@@ -511,3 +529,56 @@ def test_apply_pending_write_file_conflict_with_range_edit_on_same_file(tmp_path
     assert all("REFUSED" in a["result"] for a in applied)
     assert f.read_text() == "a\nb\nc\n"  # nothing written
     assert pending == []
+
+
+# --- apply_pending: insert_lines round trip ---
+
+def test_apply_pending_insert_lines_end_to_end_byte_identical(tmp_path, monkeypatch):
+    monkeypatch.setattr(t, "ROOT", tmp_path)
+    f = tmp_path / "sample.txt"
+    f.write_text("a\nb\nc\n")
+    monkeypatch.setattr(l, "llm_json", _fake_llm_json_sequence(
+        {"tool": "insert_lines", "args": {"path": "sample.txt", "after_line": 1, "text": "X\nY"}},
+    ))
+
+    result = l.local_task("task", max_steps=3)
+    assert f.read_text() == "a\nb\nc\n"  # dry run must not have written
+
+    applied = l.apply_pending(result["pending"])
+
+    assert f.read_text() == "a\nX\nY\nb\nc\n"
+    assert applied == [{
+        "tool": "insert_lines", "path": "sample.txt", "applied": True,
+        "result": applied[0]["result"],
+    }]
+    assert result["pending"] == []
+
+
+def test_apply_pending_insert_lines_and_replace_lines_bottom_up_ordering(tmp_path, monkeypatch):
+    """insert_lines(after_line=4) and replace_lines(start_line=2, end_line=2) on
+    the same file: applying the insert first (higher anchor) leaves the
+    replace's captured line numbers valid; applying the replace first would
+    shift line 4 before the insert runs against it.
+    """
+    monkeypatch.setattr(t, "ROOT", tmp_path)
+    f = tmp_path / "sample.txt"
+    f.write_text("1\n2\n3\n4\n5\n")
+    monkeypatch.setattr(l, "llm_json", _fake_llm_json_sequence(
+        {"tool": "replace_lines", "args": {"path": "sample.txt", "start_line": 2, "end_line": 2, "text": "TWO\nTWO_B"}},
+        {"tool": "insert_lines", "args": {"path": "sample.txt", "after_line": 4, "text": "INSERTED"}},
+    ))
+
+    result = l.local_task("task", max_steps=3)
+    assert len(result["pending"]) == 2
+
+    applied = l.apply_pending(result["pending"])
+
+    assert all(a["applied"] for a in applied)
+    assert f.read_text() == "1\nTWO\nTWO_B\n3\n4\nINSERTED\n5\n"
+
+
+def test_insert_lines_not_exposed_via_apply_pending_bypass():
+    assert "apply_pending" not in t.SYSTEM
+    assert "apply_pending" not in t.TOOLS
+    assert "insert_lines" in t.SYSTEM
+    assert "insert_lines" in t.TOOLS
