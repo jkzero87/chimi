@@ -138,6 +138,155 @@ def run_task(task, max_steps=14):
     result["escalation_reason"] = reason
     return result
 
+_VERIFY_PROMPT = """You just finished a task and gave the answer below. The answer has not been
+independently checked yet.
+
+Task: {task}
+
+Your answer: {answer}
+
+Before this answer is trusted, propose exactly ONE tool call whose real output would CONFIRM or
+REFUTE this specific answer. The tool must be able to OBSERVE the claim, not just reason about
+it -- for example, ast.parse cannot see how many blank lines separate two lines, read_file
+cannot see whether a file ends with a trailing newline byte, and wc -l cannot see file content.
+Pick the tool and exact args that actually look at the thing your answer claims.
+
+Do not set done=true yet -- this step only chooses what to check. Return only JSON."""
+
+_VERDICT_PROMPT = """Task: {task}
+
+Your answer: {answer}
+
+A verification check was performed on your behalf: {tool}({args})
+Its real output:
+{output}
+
+Does this real output SUPPORT or CONTRADICT your answer? Set done=true and put exactly one word
+in "answer": SUPPORTED or UNSUPPORTED. Return only JSON."""
+
+_RETRY_TEMPLATE = """{task}
+
+You previously answered: {answer}
+
+A verification check found this real output, which does not support that answer:
+{tool}({args}) -> {output}
+
+Reconsider the task from scratch using real tool output, and give a corrected answer."""
+
+
+def _empty_verification():
+    return {
+        "attempted": False, "tool": None, "args": None, "output": None,
+        "verdict": "not_attempted", "error": None,
+    }
+
+
+def _malformed_plan_reason(plan):
+    """None if `plan` is a well-formed, non-raw_text, non-call_failed dict;
+    otherwise a short reason string. Same checks local_task itself applies
+    to a planner response, reused here for solve's two extra planner calls
+    since they carry the same failure modes (raw_text, call_failed, non-JSON).
+    """
+    if not isinstance(plan, dict):
+        return f"plan inválido: {plan}"
+    if plan.get("raw_text") or plan.get("call_failed"):
+        flag = "raw_text" if plan.get("raw_text") else "call_failed"
+        return f"el modelo no devolvió un plan JSON válido (flag={flag}): {str(plan.get('answer', ''))[:500]}"
+    return None
+
+
+def solve(task, max_steps=14):
+    """Verification-and-retry layer over run_task. Generalises the lesson of
+    commit 2d696a5: the model corrects itself when the harness feeds back a
+    mechanical check it cannot compute for itself. Here the "mechanical
+    check" is not hardcoded per task -- the planner nominates a tool call
+    that could observe its own claim, the harness (not the planner) actually
+    runs it, and a separate planner call judges whether the real output
+    supports the original answer. SYSTEM is never touched: the verification
+    and verdict requests are ordinary user-turn prompts the harness builds,
+    sent through the same fixed JSON schema SYSTEM already declares (a tool
+    proposal for the first, done=true with a SUPPORTED/UNSUPPORTED answer
+    for the second) -- no new field, no recertification.
+
+    Returns a dict extending run_task's own (every key run_task would have
+    returned is preserved, from whichever attempt is ultimately returned)
+    plus, on EVERY return path -- not only the happy one -- "verification"
+    (tool, args, real output, verdict), "retried" (bool), and "first_attempt"
+    (the pre-retry run_task result, or None if there was no retry).
+
+    verification["verdict"] is one of:
+      "not_attempted" -- the first run didn't finish with an answer to check
+      "unknown"       -- the verification or verdict planner call itself
+                         failed or returned something unparseable
+      "supported"     -- the verdict call judged the answer supported
+      "unsupported"   -- the verdict call judged it unsupported (triggers
+                          the one retry)
+    """
+    result = run_task(task, max_steps=max_steps)
+
+    if result.get("status") != "OK":
+        return {**result, "verification": _empty_verification(), "retried": False, "first_attempt": None}
+
+    answer = result.get("answer", "")
+    verification = _empty_verification()
+    verification["attempted"] = True
+
+    try:
+        propose_plan = llm_json(
+            PORT, SYSTEM, _VERIFY_PROMPT.format(task=task, answer=answer),
+            temp=0.1, max_tokens=config.PLANNER_MAX_TOKENS,
+        )
+    except RuntimeError as e:
+        verification["error"] = f"verification proposal call failed: {e}"
+        verification["verdict"] = "unknown"
+        return {**result, "verification": verification, "retried": False, "first_attempt": None}
+
+    reason = _malformed_plan_reason(propose_plan)
+    if reason or not propose_plan.get("tool"):
+        verification["error"] = reason or "planner did not propose a verification tool call"
+        verification["verdict"] = "unknown"
+        return {**result, "verification": verification, "retried": False, "first_attempt": None}
+
+    v_tool, v_args = propose_plan.get("tool"), propose_plan.get("args") or {}
+    verification["tool"] = v_tool
+    verification["args"] = v_args
+
+    if v_tool not in TOOLS:
+        verification["output"] = f"herramienta desconocida: {v_tool}. Herramientas válidas: {sorted(TOOLS)}"
+    else:
+        try:
+            verification["output"] = TOOLS[v_tool](**v_args)
+        except Exception as e:
+            verification["output"] = f"ERROR: {e}"
+
+    try:
+        verdict_plan = llm_json(
+            PORT, SYSTEM,
+            _VERDICT_PROMPT.format(task=task, answer=answer, tool=v_tool, args=v_args, output=verification["output"]),
+            temp=0.1, max_tokens=config.PLANNER_MAX_TOKENS,
+        )
+    except RuntimeError as e:
+        verification["error"] = f"verdict call failed: {e}"
+        verification["verdict"] = "unknown"
+        return {**result, "verification": verification, "retried": False, "first_attempt": None}
+
+    reason = _malformed_plan_reason(verdict_plan)
+    if reason:
+        verification["error"] = reason
+        verification["verdict"] = "unknown"
+        return {**result, "verification": verification, "retried": False, "first_attempt": None}
+
+    unsupported = "UNSUPPORTED" in str(verdict_plan.get("answer", "")).upper()
+    verification["verdict"] = "unsupported" if unsupported else "supported"
+
+    if not unsupported:
+        return {**result, "verification": verification, "retried": False, "first_attempt": None}
+
+    retry_task = _RETRY_TEMPLATE.format(task=task, answer=answer, tool=v_tool, args=v_args, output=verification["output"])
+    retry_result = run_task(retry_task, max_steps=max_steps)
+    return {**retry_result, "verification": verification, "retried": True, "first_attempt": result}
+
+
 def apply_pending(pending):
     """Replay captured dry-run writes with dry_run=False, using the args
     captured verbatim at dry-run time -- the planner is not consulted again,

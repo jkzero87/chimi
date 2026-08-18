@@ -25,6 +25,20 @@ def _fake_llm_json_sequence(*plans):
     return _fake
 
 
+def _fake_run_task_sequence(*results):
+    """Returns a callable(task, max_steps=14) that yields `results` in order
+    on successive calls, then repeats the last one forever.
+    """
+    state = {"n": 0}
+
+    def _fake(task, max_steps=14):
+        i = state["n"]
+        state["n"] += 1
+        return results[min(i, len(results) - 1)]
+
+    return _fake
+
+
 def _stub_llm_json_factory(n_calls_before_done=0):
     calls = {"n": 0}
 
@@ -582,3 +596,170 @@ def test_insert_lines_not_exposed_via_apply_pending_bypass():
     assert "apply_pending" not in t.TOOLS
     assert "insert_lines" in t.SYSTEM
     assert "insert_lines" in t.TOOLS
+
+
+# --- solve: verification-and-retry layer over run_task ---
+
+_BASE_RUN_TASK_RESULT = {
+    "status": "OK", "answer": "42", "steps": 2, "history_capped": False,
+    "tool_calls": [], "pending": [], "profile": "fast",
+}
+
+
+def test_solve_verdict_supported_no_retry(monkeypatch):
+    monkeypatch.setattr(l, "run_task", _fake_run_task_sequence(_BASE_RUN_TASK_RESULT))
+    monkeypatch.setattr(l, "llm_json", _fake_llm_json_sequence(
+        {"tool": "read_file", "args": {"path": "x.txt"}},
+        {"done": True, "answer": "SUPPORTED"},
+    ))
+    monkeypatch.setattr(l, "TOOLS", {"read_file": lambda **kw: "file contents"})
+
+    result = l.solve("task")
+
+    assert result["verification"] == {
+        "attempted": True, "tool": "read_file", "args": {"path": "x.txt"},
+        "output": "file contents", "verdict": "supported", "error": None,
+    }
+    assert result["retried"] is False
+    assert result["first_attempt"] is None
+    for k, v in _BASE_RUN_TASK_RESULT.items():
+        assert result[k] == v
+
+
+def test_solve_verdict_unsupported_retry_fires(monkeypatch):
+    retry_result = {
+        "status": "OK", "answer": "corrected", "steps": 3, "history_capped": False,
+        "tool_calls": [], "pending": [], "profile": "fast",
+    }
+    monkeypatch.setattr(l, "run_task", _fake_run_task_sequence(_BASE_RUN_TASK_RESULT, retry_result))
+    monkeypatch.setattr(l, "llm_json", _fake_llm_json_sequence(
+        {"tool": "read_file", "args": {"path": "x.txt"}},
+        {"done": True, "answer": "UNSUPPORTED"},
+    ))
+    monkeypatch.setattr(l, "TOOLS", {"read_file": lambda **kw: "contradicting content"})
+
+    result = l.solve("task")
+
+    assert result["answer"] == "corrected"
+    assert result["status"] == "OK"
+    assert result["steps"] == 3
+    assert result["verification"]["verdict"] == "unsupported"
+    assert result["verification"]["output"] == "contradicting content"
+    assert result["retried"] is True
+    assert result["first_attempt"] == _BASE_RUN_TASK_RESULT
+
+
+def test_solve_verification_tool_call_errors(monkeypatch):
+    monkeypatch.setattr(l, "run_task", _fake_run_task_sequence(_BASE_RUN_TASK_RESULT))
+    monkeypatch.setattr(l, "llm_json", _fake_llm_json_sequence(
+        {"tool": "read_file", "args": {"path": "missing.txt"}},
+        {"done": True, "answer": "SUPPORTED"},
+    ))
+
+    def _raise(**kw):
+        raise ValueError("no existe: missing.txt")
+
+    monkeypatch.setattr(l, "TOOLS", {"read_file": _raise})
+
+    result = l.solve("task")
+
+    assert result["verification"]["output"] == "ERROR: no existe: missing.txt"
+    assert result["verification"]["verdict"] == "supported"
+    assert result["retried"] is False
+    assert result["status"] == "OK"
+
+
+def test_solve_retry_itself_failing(monkeypatch):
+    failed_retry = {
+        "status": "MAX_STEPS", "answer": "no terminé en los pasos permitidos",
+        "history": "...", "history_capped": False, "tool_calls": [], "pending": [], "profile": "fast",
+    }
+    monkeypatch.setattr(l, "run_task", _fake_run_task_sequence(_BASE_RUN_TASK_RESULT, failed_retry))
+    monkeypatch.setattr(l, "llm_json", _fake_llm_json_sequence(
+        {"tool": "read_file", "args": {"path": "x.txt"}},
+        {"done": True, "answer": "UNSUPPORTED"},
+    ))
+    monkeypatch.setattr(l, "TOOLS", {"read_file": lambda **kw: "contradicting"})
+
+    result = l.solve("task")
+
+    assert result["status"] == "MAX_STEPS"
+    assert result["answer"] == "no terminé en los pasos permitidos"
+    assert result["retried"] is True
+    assert result["first_attempt"] == _BASE_RUN_TASK_RESULT
+    assert result["verification"]["verdict"] == "unsupported"
+    assert "history" in result  # forwarded from the failed retry
+    assert "steps" not in result  # MAX_STEPS never sets steps -- pre-existing local_task behavior
+
+
+def test_solve_skips_verification_when_first_run_not_ok(monkeypatch):
+    not_ok_result = {
+        "status": "MAX_STEPS", "answer": "no terminé en los pasos permitidos",
+        "history": "...", "history_capped": False, "tool_calls": [], "pending": [], "profile": "fast",
+    }
+    calls = {"n": 0}
+
+    def _fake_run_task(task, max_steps=14):
+        calls["n"] += 1
+        return not_ok_result
+
+    def _fail_llm_json(*a, **k):
+        raise AssertionError("llm_json must not be called when the first run did not finish OK")
+
+    monkeypatch.setattr(l, "run_task", _fake_run_task)
+    monkeypatch.setattr(l, "llm_json", _fail_llm_json)
+
+    result = l.solve("task")
+
+    assert calls["n"] == 1
+    assert result["status"] == "MAX_STEPS"
+    assert result["verification"] == {
+        "attempted": False, "tool": None, "args": None, "output": None,
+        "verdict": "not_attempted", "error": None,
+    }
+    assert result["retried"] is False
+    assert result["first_attempt"] is None
+
+
+def test_solve_malformed_verification_proposal_yields_unknown_verdict(monkeypatch):
+    monkeypatch.setattr(l, "run_task", _fake_run_task_sequence(_BASE_RUN_TASK_RESULT))
+    monkeypatch.setattr(l, "llm_json", lambda *a, **k: {"answer": "some raw thought blob", "raw_text": True})
+
+    result = l.solve("task")
+
+    assert result["verification"]["verdict"] == "unknown"
+    assert result["verification"]["error"] is not None
+    assert result["retried"] is False
+    assert result["first_attempt"] is None
+    assert result["answer"] == "42"
+
+
+def test_solve_verification_runtime_error_yields_unknown_verdict(monkeypatch):
+    monkeypatch.setattr(l, "run_task", _fake_run_task_sequence(_BASE_RUN_TASK_RESULT))
+
+    def _raise(*a, **k):
+        raise RuntimeError("llama-server unreachable")
+
+    monkeypatch.setattr(l, "llm_json", _raise)
+
+    result = l.solve("task")
+
+    assert result["verification"]["verdict"] == "unknown"
+    assert "llama-server unreachable" in result["verification"]["error"]
+    assert result["retried"] is False
+    assert result["answer"] == "42"
+
+
+def test_solve_unknown_verification_tool_proposed(monkeypatch):
+    monkeypatch.setattr(l, "run_task", _fake_run_task_sequence(_BASE_RUN_TASK_RESULT))
+    monkeypatch.setattr(l, "llm_json", _fake_llm_json_sequence(
+        {"tool": "nonexistent_tool", "args": {}},
+        {"done": True, "answer": "SUPPORTED"},
+    ))
+    monkeypatch.setattr(l, "TOOLS", {"read_file": lambda **kw: "x"})
+
+    result = l.solve("task")
+
+    assert "herramienta desconocida" in result["verification"]["output"]
+    assert result["verification"]["verdict"] == "supported"
+    assert result["retried"] is False
